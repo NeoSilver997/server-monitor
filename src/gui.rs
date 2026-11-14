@@ -102,6 +102,7 @@ struct Model {
     rows: HashMap<String, Row>,
     log: Vec<String>,
     summary: String,
+    down_only: bool,
     log_day: String,
     last_loop: Option<Instant>,
     force: bool,
@@ -159,6 +160,7 @@ impl WatcherApp {
             rows: HashMap::new(),
             log: Vec::new(),
             summary: "servers  up 0 / down 0".into(),
+            down_only: false,
             log_day: today(),
             last_loop: None,
             force: false,
@@ -258,94 +260,143 @@ fn drain(app: &mut WatcherApp) {
 
 fn draw_main(ui: &mut egui::Ui, m: &mut Model) {
     egui::CentralPanel::default().show(ui, |ui| {
-        ui.label(egui::RichText::new(&m.summary).strong().color(egui::Color32::from_rgb(0xdd, 0xdd, 0xdd)));
-        ui.add_space(4.0);
+        let (up, down) = counts(m);
         ui.horizontal(|ui| {
-            header(ui, 180.0, "Name");
-            header(ui, 120.0, "Status");
-            header(ui, 80.0, "Last check");
-            header(ui, 60.0, "Port");
+            ui.label(egui::RichText::new(format!("{up} up")).strong().color(State::Up.color()));
+            ui.label(
+                egui::RichText::new(format!("{down} down"))
+                    .strong()
+                    .color(if down == 0 { egui::Color32::GRAY } else { State::Stopped.color() }),
+            );
+            ui.add_space(8.0);
+            ui.toggle_value(&mut m.down_only, "Down only");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Open Log").clicked() {
+                    let path = m.paths.log();
+                    if path.exists() {
+                        if let Err(e) = process::open_with_shell(&path.display().to_string()) {
+                            m.error = Some(e);
+                        }
+                    } else {
+                        m.error = Some("No log yet".into());
+                    }
+                }
+                if ui.button("Export Config").clicked() {
+                    export_config(m);
+                }
+                if ui.button("Dashboard").clicked() {
+                    m.dash_open = true;
+                    m.next_fetch = Some(Instant::now());
+                }
+                if ui.button("Scan").clicked() {
+                    m.scan_open = true;
+                    begin_scan(m);
+                }
+                if ui.button("Settings").clicked() {
+                    m.drafts = m.services.iter().map(draft_from).collect();
+                    renumber(m);
+                    m.settings_open = true;
+                }
+                let check = egui::Button::new(egui::RichText::new("Check now").strong())
+                    .fill(egui::Color32::from_rgb(0x2a, 0x4a, 0x6a));
+                if ui.add(check).clicked() {
+                    m.force = true;
+                }
+            });
         });
-        let rows_h = (ui.available_height() - 190.0).max(120.0);
+        ui.add_space(6.0);
+        let rows_h = (ui.available_height() - 168.0).max(120.0);
         egui::ScrollArea::vertical().id_salt("rows").max_height(rows_h).show(ui, |ui| {
-            let n = m.services.len();
-            for i in 0..n {
-                let name = m.services[i].name.clone();
-                let port = m.services[i].port;
-                let key = m.services[i].key();
-                let state = m.rows.get(&key).map(|r| r.state).unwrap_or(State::Checking);
-                let last = m.rows.get(&key).and_then(|r| r.last.clone()).unwrap_or_else(|| "never".into());
-                let bg = if i % 2 == 0 {
-                    egui::Color32::from_rgb(0x1e, 0x1e, 0x1e)
-                } else {
-                    egui::Color32::from_rgb(0x23, 0x23, 0x23)
-                };
-                ui.push_id(i, |ui| {
-                egui::Frame::new().fill(bg).inner_margin(egui::Margin::symmetric(4, 2)).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.add_sized([180.0, 18.0], egui::Label::new(&name));
+            egui::Grid::new("svc-rows")
+                .num_columns(5)
+                .striped(true)
+                .spacing([12.0, 6.0])
+                .show(ui, |ui| {
+                    header(ui, 210.0, "Name");
+                    header(ui, 110.0, "Status");
+                    header(ui, 80.0, "Last check");
+                    header(ui, 56.0, "Port");
+                    header(ui, 200.0, "");
+                    ui.end_row();
+                    let n = m.services.len();
+                    let mut shown = 0;
+                    for i in 0..n {
+                        let name = m.services[i].name.clone();
+                        let host = m.services[i].host.clone();
+                        let port = m.services[i].port;
+                        let key = m.services[i].key();
+                        let state = m.rows.get(&key).map(|r| r.state).unwrap_or(State::Checking);
+                        if m.down_only && state != State::Stopped {
+                            continue;
+                        }
+                        shown += 1;
+                        let last = m.rows.get(&key).and_then(|r| r.last.clone()).unwrap_or_else(|| "never".into());
+                        let dup = m.services.iter().filter(|s| s.name == name).count() > 1;
+                        let title = if dup { format!("{name}  :{port}") } else { name };
+                        ui.horizontal(|ui| {
+                            let (rect, _) = ui.allocate_exact_size(egui::vec2(4.0, 16.0), egui::Sense::hover());
+                            ui.painter().rect_filled(rect, 1.0, state.color());
+                            ui.add_sized([196.0, 18.0], egui::Label::new(&title).truncate());
+                        });
                         ui.add_sized(
-                            [120.0, 18.0],
-                            egui::Label::new(egui::RichText::new(state.text()).color(state.color())),
+                            [110.0, 18.0],
+                            egui::Label::new(egui::RichText::new(state.text()).strong().color(state.color())),
                         );
-                        ui.add_sized([80.0, 18.0], egui::Label::new(egui::RichText::new(last).color(egui::Color32::from_rgb(0xaa, 0xaa, 0xaa))));
+                        ui.add_sized(
+                            [80.0, 18.0],
+                            egui::Label::new(egui::RichText::new(last).color(egui::Color32::from_rgb(0xaa, 0xaa, 0xaa))),
+                        );
                         if ui.link(port.to_string()).clicked() {
                             open_service(m, i);
                         }
-                        if ui.button(egui::RichText::new("▶ start").color(State::Running.color())).clicked() {
-                            start_now(m, i);
-                        }
-                        if ui.button(egui::RichText::new("■ stop").color(State::Stopped.color())).clicked() {
-                            stop_now(m, i);
-                        }
-                        if ui.button(egui::RichText::new("▤ console").color(State::Up.color())).clicked() {
-                            let key = m.services[i].key();
-                            if !m.consoles.contains(&key) {
-                                m.consoles.push(key);
-                            }
-                        }
-                    });
+                        ui.push_id(i, |ui| {
+                            let local = is_local(&host);
+                            let (can_start, start_why) = match state {
+                                State::Stopped if local => (true, ""),
+                                State::Stopped => (false, "Remote host"),
+                                State::Checking => (false, "Still checking"),
+                                _ => (false, "Already up"),
+                            };
+                            let can_stop = matches!(state, State::Running | State::Up);
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_enabled(can_start, egui::Button::new("Start"))
+                                    .on_disabled_hover_text(start_why)
+                                    .clicked()
+                                {
+                                    start_now(m, i);
+                                }
+                                if ui
+                                    .add_enabled(can_stop, egui::Button::new("Stop"))
+                                    .on_disabled_hover_text("Nothing is listening")
+                                    .clicked()
+                                {
+                                    stop_now(m, i);
+                                }
+                                if ui.button("Console").clicked() {
+                                    let key = m.services[i].key();
+                                    if !m.consoles.contains(&key) {
+                                        m.consoles.push(key);
+                                    }
+                                }
+                            });
+                        });
+                        ui.end_row();
+                    }
+                    if shown == 0 {
+                        ui.label(if m.down_only { "Nothing is down." } else { "No services." });
+                        ui.end_row();
+                    }
                 });
-                });
-            }
         });
-        ui.add_space(6.0);
+        ui.add_space(8.0);
         ui.label(egui::RichText::new("log").small().color(egui::Color32::GRAY));
         egui::ScrollArea::vertical().id_salt("log").stick_to_bottom(true).max_height(140.0).show(ui, |ui| {
+            if m.log.is_empty() {
+                ui.label(egui::RichText::new("No events yet.").color(egui::Color32::GRAY));
+            }
             for line in &m.log {
-                ui.label(egui::RichText::new(line).monospace().color(egui::Color32::from_rgb(0x00, 0xff, 0x66)));
-            }
-        });
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            if ui.button("Check Now").clicked() {
-                m.force = true;
-            }
-            if ui.button("Settings").clicked() {
-                m.drafts = m.services.iter().map(draft_from).collect();
-                renumber(m);
-                m.settings_open = true;
-            }
-            if ui.button("Scan").clicked() {
-                m.scan_open = true;
-                begin_scan(m);
-            }
-            if ui.button("Dashboard").clicked() {
-                m.dash_open = true;
-                m.next_fetch = Some(Instant::now());
-            }
-            if ui.button("Export Config").clicked() {
-                export_config(m);
-            }
-            if ui.button("Open Log").clicked() {
-                let path = m.paths.log();
-                if path.exists() {
-                    if let Err(e) = process::open_with_shell(&path.display().to_string()) {
-                        m.error = Some(e);
-                    }
-                } else {
-                    m.error = Some("No log yet".into());
-                }
+                ui.label(egui::RichText::new(line).monospace().color(log_color(line)));
             }
         });
         if m.error.is_some() {
@@ -369,6 +420,18 @@ fn header(ui: &mut egui::Ui, w: f32, text: &str) {
         [w, 16.0],
         egui::Label::new(egui::RichText::new(text).small().strong().color(egui::Color32::GRAY)),
     );
+}
+
+fn log_color(line: &str) -> egui::Color32 {
+    if line.contains("FAILED") {
+        egui::Color32::from_rgb(0xff, 0x66, 0x66)
+    } else if line.contains("started") || line.contains("daily max") {
+        egui::Color32::from_rgb(0x66, 0xff, 0x99)
+    } else if line.contains("auto-restart off") || line.contains("not startable") {
+        egui::Color32::from_rgb(0x88, 0x88, 0x88)
+    } else {
+        egui::Color32::from_rgb(0x00, 0xff, 0x66)
+    }
 }
 
 fn spawn_viewports(ctx: &egui::Context, model: &Arc<Mutex<Model>>) {
@@ -633,6 +696,7 @@ fn scan_viewport(model: &Mutex<Model>, ui: &mut egui::Ui) {
             ui.label(egui::RichText::new("Nothing found.").color(egui::Color32::from_rgb(0xff, 0x88, 0x88)));
         }
         let cols = ["Process", "Call path", "Working dir", "Port", "PID", "Flag", "Command"];
+        let widths = [90.0_f32, 280.0, 220.0, 56.0, 64.0, 64.0, 360.0];
         let mut order: Vec<usize> = (0..m.candidates.len()).collect();
         let sort = m.scan_sort;
         let desc = m.scan_desc;
@@ -647,10 +711,15 @@ fn scan_viewport(model: &Mutex<Model>, ui: &mut egui::Ui) {
             if desc { ord.reverse() } else { ord }
         });
         egui::ScrollArea::both().id_salt("scan-rows").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.add_sized([28.0, 16.0], egui::Label::new(""));
+            egui::Grid::new("scan-grid").num_columns(8).striped(true).spacing([8.0, 4.0]).show(ui, |ui| {
+                ui.label("");
                 for (i, title) in cols.iter().enumerate() {
-                    if ui.button(*title).clicked() {
+                    let mark = if m.scan_sort == i {
+                        if m.scan_desc { " ↓" } else { " ↑" }
+                    } else {
+                        ""
+                    };
+                    if ui.button(format!("{title}{mark}")).clicked() {
                         if m.scan_sort == i {
                             m.scan_desc = !m.scan_desc;
                         } else {
@@ -659,28 +728,31 @@ fn scan_viewport(model: &Mutex<Model>, ui: &mut egui::Ui) {
                         }
                     }
                 }
-            });
-            for idx in order {
-                ui.push_id(idx, |ui| {
-                let worker = m.candidates[idx].flag == "worker";
-                let color = if worker {
-                    egui::Color32::from_rgb(0xff, 0x88, 0x88)
-                } else {
-                    egui::Color32::from_rgb(0xcc, 0xff, 0xcc)
-                };
-                ui.horizontal(|ui| {
-                    let mut on = m.scan_sel.contains(&idx);
-                    if ui.checkbox(&mut on, "").changed() {
-                        if on { m.scan_sel.insert(idx); } else { m.scan_sel.remove(&idx); }
-                    }
+                ui.end_row();
+                for idx in order {
+                    let worker = m.candidates[idx].flag == "worker";
+                    let color = if worker {
+                        egui::Color32::from_rgb(0xff, 0x88, 0x88)
+                    } else {
+                        egui::Color32::from_rgb(0xcc, 0xff, 0xcc)
+                    };
+                    ui.push_id(idx, |ui| {
+                        let mut on = m.scan_sel.contains(&idx);
+                        if ui.checkbox(&mut on, "").changed() {
+                            if on { m.scan_sel.insert(idx); } else { m.scan_sel.remove(&idx); }
+                        }
+                    });
                     for col in 0..7 {
                         let text = scan_cell(&m.candidates[idx], col);
-                        ui.add(egui::Label::new(egui::RichText::new(text).color(color).monospace()));
-                        ui.add_space(8.0);
+                        ui.add_sized(
+                            [widths[col], 18.0],
+                            egui::Label::new(egui::RichText::new(&text).monospace().color(color)).truncate(),
+                        )
+                        .on_hover_text(text);
                     }
-                });
-                });
-            }
+                    ui.end_row();
+                }
+            });
         });
     });
 }
