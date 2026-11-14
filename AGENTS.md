@@ -26,8 +26,9 @@ plain JSON array of service objects (no wrapper object, no comments, no trailing
 3. Use absolute paths for the executable. Paths must be JSON-escaped (`C:\\AI_Server\\...`).
 4. `port` and `interval` are numbers, not strings. `auto_restart` is a real boolean.
 5. Do not change a port, interval, `cmd` or `cwd` that the user set unless the task asks for it.
-6. The config is read once at startup (`load_settings()`), so an edit only takes effect after
-   the watcher is restarted. Editing through the Settings UI writes the same file immediately.
+6. The Rust watcher (`server-watcher`) and the older Python scripts read this file at startup.
+   An edit on disk takes effect after the watcher is restarted. Saving in the Settings window
+   writes the same file immediately and updates the running process.
 
 ## Before writing
 
@@ -49,7 +50,8 @@ plain JSON array of service objects (no wrapper object, no comments, no trailing
 resource knobs `gputaskman_exe` (path to GpuTaskMan) and `resource_top_n` (how many top apps
 to keep in the snapshot, default 5). Only keys that exist in `FIELD_TITLES` in
 `server_watcher.py` are valid for `fields`; the order in the list is the order of the tiles,
-so keep it rather than re-sorting it.
+so keep it rather than re-sorting it. The Rust window uses `FIELD_GROUPS` in `src/metrics.rs`,
+which is the metrics tiles only and does not yet include the Resources group.
 
 The Settings → Dashboard field picker is driven by `FIELD_GROUPS` / `FIELD_TITLES`. The
 `Resources` group covers host RAM / top apps / VRAM process fields (`ram_phys`, `ram_commit`,
@@ -69,4 +71,4 @@ tiles are built, and new keys appear in the picker (off until ordered).
 - Editing `dashboard_settings.json` (or `server_watcher_settings.json`) on disk only takes
   effect after the watcher is **restarted**. Changes made through the Settings UI write the
   same file and apply immediately (dashboards refresh; the strip picks up new knobs on its
-  next refresh cycle).
+  next refresh cycle). The Rust window follows the same restart rule for edits made on disk.

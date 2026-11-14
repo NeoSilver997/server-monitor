@@ -10,3 +10,6 @@ service_logs/
 __pycache__/
 
 .worktrees/
+
+# Rust build output
+/target

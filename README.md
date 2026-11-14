@@ -1,24 +1,36 @@
 # WinServerMonitor (Server Watcher)
 
-A single-file Windows desktop tool that watches a list of local services, reports
-their health, and automatically restarts any that are down.
+A desktop app that watches a list of services, reports their health, and restarts any that are down.
+
+The program is the Rust binary `server-watcher`. It reads the same JSON files as before.
+`server_watcher.py`, `server_watcher_cli.py`, and `server_watcher_wsl.py` are the previous implementation.
 
 ## Requirements
 
-- Python 3.7+ with `tkinter` (bundled with the standard CPython Windows installer)
-- Windows only — uses `subprocess.CREATE_NO_WINDOW` and `os.startfile`
-- No third-party dependencies
+- Rust 1.95 or newer. `rust-toolchain.toml` pins 1.97, which rustup selects in this folder.
+- Windows for the desktop window. The same crate also builds on Unix for the WSL-style CLI.
+- Run it from this folder. Settings, logs, and exports follow the working directory.
 
 ## Quick start
 
 ```powershell
 cd C:\AI_Server\Coding\WinServerMonitor
-python server_watcher.py
+cargo run --release
 ```
 
-On first run the app uses the built-in defaults and writes
-`server_watcher_settings.json` next to it. Keep the working directory as the
-project folder so the settings and log files stay in the same place.
+No arguments opens the window. The binary is also the CLI:
+
+```text
+server-watcher check [--no-restart] [--gateway]
+server-watcher run [--no-restart] [--gateway]
+server-watcher list
+server-watcher start <name>
+server-watcher scan [--add]
+server-watcher metrics [--watch SECONDS] [--gateway]
+```
+
+`check` exits 1 when any service is down. `run` repeats until Ctrl+C.
+`check` and `run` restart down services unless you pass `--no-restart`.
 
 ## What it does
 
@@ -34,8 +46,8 @@ For each configured service, on its own interval:
    launched hidden, the restart counter is incremented, and the settings are saved. Remote hosts
    are reported as down but never started — the app can only launch processes on this machine.
 
-The GUI refreshes every second via `root.after`, and the restart counters are
-persisted so they survive app restarts.
+The window checks due services about once a second, and the restart counters are
+persisted so they survive app restarts. Check Now ignores the intervals.
 
 ## Configuration
 
@@ -116,7 +128,8 @@ A corrupt or missing settings file falls back to the built-in default
     config on the next Save. A row left completely blank is skipped, and Save names the row
     when Name, Port or Interval is missing or non-numeric.
   - **Dashboard tab** — **Metrics URL**, **Opacity** (40–100%), **Refresh** (5–600s),
-    **GpuTaskMan** path, **Resource top N** (3–15), and the **Dashboard fields** picker. Each of the 62 fields exposed by `/metrics` (grouped as
+    and the **Dashboard fields** picker. The Python Settings window also has a **GpuTaskMan**
+    path and **Resource top N** (3–15). Each of the 62 fields exposed by `/metrics` (grouped as
     hardware / engine / live / totals / conversation_cache / hardware_static) has a small number
     box that is its tile order: `1` is the first tile, `2` the second, and so on. Blank or `0`
     hides the field. The picker shows a live `N selected` count. Everything on this tab applies
@@ -137,8 +150,9 @@ A corrupt or missing settings file falls back to the built-in default
   `start-server.js`, `jest-worker`, `babel-loader`); worker rows are shown in red.
   Select one or more and Add Selected to append them to the config
   (interval 60s, no health URL). One row per PID — the lowest listening port wins.
-- **Resources** — the main window shows a compact strip above the service list
+- **Resources** — the Python watcher shows a compact strip above the service list
   (`RAM` / `Commit` / `Top` / `VRAM`), refreshed on the dashboard interval (minimum 15s).
+  The Rust window does not show this strip yet.
   The Dashboard overlay can also show **Resources** tiles (`ram_phys`, `ram_commit`, `top_app`,
   `vram_used`, `vram_top`, …) from the same local collectors (`psutil` + GpuTaskMan). Configure
   the GpuTaskMan exe path and top-N count under Settings → Dashboard. `winproc-tui` is optional
@@ -209,12 +223,10 @@ current file.
 - A service that exits immediately is relaunched on every interval — there is no
   backoff, max-restart cap, or grace period for slow-to-bind ports, so duplicate
   instances can accumulate.
-- Network checks run on the Tk event loop, so a hanging endpoint can freeze the UI
-  for a few seconds.
+- Network checks run on background threads. A slow endpoint does not freeze the window.
 - Rows are keyed by `name host:port`, so the same name on a different port is a separate row;
   renaming a service (or changing its host/port in Settings) drops its status and last-check time,
   which start again from `checking` / `never`.
-- The Command field is re-parsed with plain whitespace splitting, so arguments
-  containing spaces are broken on save. Use the JSON file for commands with spaced
-  or quoted arguments.
+- Settings stores the call path separately from the arguments, one argument per line.
+  A line that contains a quote is split with quote rules; any other line is a single argument.
 - Settings and log paths are relative to the working directory, not the script folder.
