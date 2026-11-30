@@ -20,6 +20,10 @@ use crate::process::{self, start_service, stop_service, Candidate};
 use crate::textutil::{self, arg_lines, clock, first_number, is_local, today, CONSOLE_TAIL_BYTES};
 
 const TILE_W: f32 = 190.0;
+const GPU_TILE_W: f32 = 280.0;
+const GPU_TILE_VALUE_CHARS: usize = 52;
+const DASH_TILE_GAP: f32 = 6.0;
+const DASH_FRAME_PADDING: f32 = 16.0;
 const SERVICE_GRID_FIXED_WIDTH: f32 = 210.0 + 110.0 + 80.0 + 56.0 + 4.0 * 12.0;
 const SERVICE_ACTION_MIN_WIDTH: f32 = 200.0;
 
@@ -887,13 +891,27 @@ fn dash_viewport(model: &Mutex<Model>, ui: &mut egui::Ui) {
                     };
                     ui.label(egui::RichText::new(message).color(egui::Color32::GRAY));
                 }
-                let width = ui.available_width().max(TILE_W);
-                let cols = ((width / TILE_W).floor() as usize).clamp(1, 6);
+                let gpu_mode = m.dash_source == DashboardSource::GpuTaskMan;
+                let tile_width = if gpu_mode { GPU_TILE_W } else { TILE_W };
+                let min_width = if gpu_mode {
+                    GPU_TILE_W * 2.0 + DASH_TILE_GAP
+                } else {
+                    TILE_W
+                };
+                let width = ui.available_width().max(min_width);
+                let cols = (((width + DASH_TILE_GAP) / (tile_width + DASH_TILE_GAP)).floor() as usize)
+                    .clamp(1, 6);
                 let n = keys.len().max(1);
                 if m.dash_layout != (cols, keys.len()) {
                     let rows = (n + cols - 1) / cols;
-                    let height = rows as f32 * (if m.dash_edit { 78.0 } else { 58.0 }) + 130.0;
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(width.max(420.0), height)));
+                    let row_height = if gpu_mode || m.dash_edit { 78.0 } else { 58.0 };
+                    let height = rows as f32 * row_height + 130.0;
+                    let viewport_width = if gpu_mode {
+                        width + DASH_FRAME_PADDING
+                    } else {
+                        width.max(420.0)
+                    };
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(viewport_width, height)));
                     m.dash_layout = (cols, keys.len());
                 }
                 let mut drop_key: Option<String> = None;
@@ -901,12 +919,17 @@ fn dash_viewport(model: &Mutex<Model>, ui: &mut egui::Ui) {
                 egui::Grid::new("tiles").num_columns(cols).spacing([6.0, 6.0]).show(ui, |ui| {
                     for (i, key) in keys.iter().enumerate() {
                         ui.push_id(key, |ui| {
-                        let value = m.dash_values.iter().find(|(k, _)| k == key).map(|(_, v)| textutil::clip(v, 32)).unwrap_or_else(|| "-".into());
+                        let value = m.dash_values.iter().find(|(k, _)| k == key).map(|(_, v)| {
+                            textutil::clip(v, if gpu_mode { GPU_TILE_VALUE_CHARS } else { 32 })
+                        }).unwrap_or_else(|| "-".into());
                         let tile = egui::Frame::new()
                             .fill(egui::Color32::from_rgb(0x1e, 0x1e, 0x1e))
                             .inner_margin(6.0)
                             .show(ui, |ui| {
-                                ui.set_min_width(TILE_W - 16.0);
+                                ui.set_min_width(tile_width - 16.0);
+                                if gpu_mode {
+                                    ui.set_min_height(54.0);
+                                }
                                 ui.horizontal(|ui| {
                                     let title = match m.dash_source {
                                         DashboardSource::GpuTaskMan => gputaskman::field_title(key),

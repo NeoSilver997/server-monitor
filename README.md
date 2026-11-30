@@ -131,7 +131,8 @@ A corrupt or missing settings file falls back to the built-in default
   `daily_extremes.json`; new daily maxima are written to the log. When the endpoint fetch fails,
   its tiles are cleared and the dashboard tries GpuTaskMan, showing only its GPU name, VRAM use,
   temperature, power, and top VRAM-using processes. If GpuTaskMan is also unavailable, no stale
-  endpoint tiles are shown. Set `gputaskman_exe` in `dashboard_settings.json` or use the
+  endpoint tiles are shown. GPU fallback uses wider, taller tiles so process details fit better.
+  Set `gputaskman_exe` in `dashboard_settings.json` or use the
   `GPUTASKMAN_EXE` environment variable to select its executable; otherwise the standard
   `C:\AI_Server\Tools\gputaskman\gputaskman-0.3.4-windows-x64\gputaskman.exe` path is used.
 
