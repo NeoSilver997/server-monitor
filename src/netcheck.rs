@@ -53,12 +53,15 @@ pub fn probe(host: &str, port: u16, url: &str, gateway: &str) -> (bool, bool) {
     (open, healthy)
 }
 
-pub fn fetch_metrics(url: &str, timeout: Duration) -> Result<Value, String> {
-    let resp = agent(timeout)
-        .get(url)
-        .set("Accept", "application/json")
-        .call()
-        .map_err(|e| e.to_string())?;
+pub fn fetch_metrics(url: &str, token: &str, timeout: Duration) -> Result<Value, String> {
+    let request = agent(timeout).get(url).set("Accept", "application/json");
+    let token = token.trim();
+    let request = if token.is_empty() {
+        request
+    } else {
+        request.set("Authorization", &format!("Bearer {token}"))
+    };
+    let resp = request.call().map_err(|e| e.to_string())?;
     resp.into_json::<Value>().map_err(|e| e.to_string())
 }
 
@@ -87,5 +90,36 @@ mod tests {
         assert!(http_ok(&format!("http://127.0.0.1:{port}/health"), Duration::from_secs(2)));
         assert!(http_ok("", Duration::from_secs(1)));
         assert!(!port_open("127.0.0.1", 1, Duration::from_millis(200)));
+    }
+
+    #[test]
+    fn fetch_metrics_sends_bearer_token() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 512];
+            loop {
+                let n = sock.read(&mut buf).unwrap();
+                request.extend_from_slice(&buf[..n]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            assert!(String::from_utf8_lossy(&request)
+                .contains("Authorization: Bearer test-secret"));
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .unwrap();
+        });
+
+        let data = fetch_metrics(
+            &format!("http://127.0.0.1:{port}/metrics"),
+            "test-secret",
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert!(data.is_object());
+        server.join().unwrap();
     }
 }

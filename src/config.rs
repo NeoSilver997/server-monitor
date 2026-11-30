@@ -84,6 +84,8 @@ impl Service {
 pub struct Dashboard {
     #[serde(default = "default_dash_url")]
     pub url: String,
+    #[serde(default)]
+    pub metrics_token: String,
     #[serde(default = "default_opacity")]
     pub opacity: f64,
     #[serde(default = "default_refresh")]
@@ -111,6 +113,7 @@ impl Default for Dashboard {
     fn default() -> Self {
         Self {
             url: default_dash_url(),
+            metrics_token: String::new(),
             opacity: default_opacity(),
             refresh: default_refresh(),
             fields: default_fields(),
@@ -274,7 +277,7 @@ mod tests {
         let path = dir.join("dash.json");
         fs::write(
             &path,
-            r#"{"url":"http://127.0.0.1:9/metrics","opacity":0.5,"refresh":12,"fields":["cpu"],"note":"keep-me"}"#,
+            r#"{"url":"http://127.0.0.1:9/metrics","metrics_token":"test-token","opacity":0.5,"refresh":12,"fields":["cpu"],"note":"keep-me"}"#,
         )
         .unwrap();
         let dash = load_dashboard(&path);
@@ -282,6 +285,7 @@ mod tests {
         save_dashboard(&path, &dash).unwrap();
         let again = load_dashboard(&path);
         assert_eq!(again.extra.get("note").and_then(|v| v.as_str()), Some("keep-me"));
+        assert_eq!(again.metrics_token, "test-token");
         assert_eq!(again.fields, vec!["cpu".to_string()]);
     }
 

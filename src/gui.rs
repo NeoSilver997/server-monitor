@@ -12,6 +12,7 @@ use crate::config::{
     self, load_daily, load_dashboard, load_services_or_default, save_daily, save_dashboard,
     save_services, Daily, Dashboard, Paths, Service,
 };
+use crate::gputaskman;
 use crate::logs::{self, append_log, service_log_path};
 use crate::metrics::{self, field_title, fields_from_order, known_field, FIELD_GROUPS};
 use crate::netcheck::{self, probe};
@@ -19,6 +20,8 @@ use crate::process::{self, start_service, stop_service, Candidate};
 use crate::textutil::{self, arg_lines, clock, first_number, is_local, today, CONSOLE_TAIL_BYTES};
 
 const TILE_W: f32 = 190.0;
+const SERVICE_GRID_FIXED_WIDTH: f32 = 210.0 + 110.0 + 80.0 + 56.0 + 4.0 * 12.0;
+const SERVICE_ACTION_MIN_WIDTH: f32 = 200.0;
 
 pub fn run() -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -91,7 +94,21 @@ struct ConsoleView {
 enum Msg {
     Probe { key: String, port_ok: bool, healthy: bool },
     Scan(Result<Vec<Candidate>, String>),
-    Metrics(Result<Vec<(String, String)>, String>),
+    MetricsFallbackStarted(String),
+    Metrics(MetricsData),
+}
+
+enum MetricsData {
+    Endpoint(Vec<(String, String)>),
+    GpuTaskMan(Vec<(String, String)>),
+    Unavailable(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DashboardSource {
+    Endpoint,
+    GpuTaskMan,
+    Unavailable,
 }
 
 struct Model {
@@ -123,6 +140,7 @@ struct Model {
     dash_open: bool,
     dash_edit: bool,
     dash: Dashboard,
+    dash_source: DashboardSource,
     dash_values: Vec<(String, String)>,
     dash_stamp: String,
     dash_fetching: bool,
@@ -181,6 +199,7 @@ impl WatcherApp {
             dash_open: false,
             dash_edit: false,
             dash,
+            dash_source: DashboardSource::Endpoint,
             dash_values: Vec::new(),
             dash_stamp: "updated never".into(),
             dash_fetching: false,
@@ -252,6 +271,14 @@ fn drain(app: &mut WatcherApp) {
                     Err(e) => m.error = Some(e),
                 }
             }
+            Msg::MetricsFallbackStarted(error) => {
+                m.dash_source = DashboardSource::GpuTaskMan;
+                m.dash_edit = false;
+                m.dash_values.clear();
+                m.dash_layout = (0, 0);
+                m.dash_stamp = "loading GpuTaskMan".into();
+                logline(&mut m, format!("[{}] metrics fetch failed: {error}", clock()));
+            }
             Msg::Metrics(result) => apply_metrics(&mut m, result),
         }
         update_summary(&mut m);
@@ -306,7 +333,14 @@ fn draw_main(ui: &mut egui::Ui, m: &mut Model) {
         });
         ui.add_space(6.0);
         let rows_h = (ui.available_height() - 168.0).max(120.0);
-        egui::ScrollArea::vertical().id_salt("rows").max_height(rows_h).show(ui, |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("rows")
+            .max_height(rows_h)
+            .auto_shrink(false)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+            .show(ui, |ui| {
+            let action_col_width =
+                (ui.available_width() - SERVICE_GRID_FIXED_WIDTH).max(SERVICE_ACTION_MIN_WIDTH);
             egui::Grid::new("svc-rows")
                 .num_columns(5)
                 .striped(true)
@@ -316,7 +350,7 @@ fn draw_main(ui: &mut egui::Ui, m: &mut Model) {
                     header(ui, 110.0, "Status");
                     header(ui, 80.0, "Last check");
                     header(ui, 56.0, "Port");
-                    header(ui, 200.0, "");
+                    header(ui, action_col_width, "");
                     ui.end_row();
                     let n = m.services.len();
                     let mut shown = 0;
@@ -391,7 +425,12 @@ fn draw_main(ui: &mut egui::Ui, m: &mut Model) {
         });
         ui.add_space(8.0);
         ui.label(egui::RichText::new("log").small().color(egui::Color32::GRAY));
-        egui::ScrollArea::vertical().id_salt("log").stick_to_bottom(true).max_height(140.0).show(ui, |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("log")
+            .stick_to_bottom(true)
+            .max_height(140.0)
+            .auto_shrink(false)
+            .show(ui, |ui| {
             if m.log.is_empty() {
                 ui.label(egui::RichText::new("No events yet.").color(egui::Color32::GRAY));
             }
@@ -610,6 +649,22 @@ fn dashboard_tab(ui: &mut egui::Ui, m: &mut Model) {
             m.next_fetch = Some(Instant::now());
         }
     });
+    let mut token = m.dash.metrics_token.clone();
+    ui.horizontal(|ui| {
+        ui.label("Metrics token");
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut token)
+                .desired_width(300.0)
+                .password(true),
+        );
+        if resp.changed() && token != m.dash.metrics_token {
+            m.dash.metrics_token = token;
+            if let Err(e) = save_dashboard(&m.paths.dashboard(), &m.dash) {
+                m.error = Some(e);
+            }
+            m.next_fetch = Some(Instant::now());
+        }
+    });
     let mut pct = (m.dash.opacity * 100.0).round() as i32;
     ui.horizontal(|ui| {
         ui.label("Opacity");
@@ -807,13 +862,31 @@ fn dash_viewport(model: &Mutex<Model>, ui: &mut egui::Ui) {
                         if ui.button("-").clicked() {
                             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                         }
-                        let edit_label = if m.dash_edit { "done" } else { "edit" };
-                        if ui.button(edit_label).clicked() {
-                            m.dash_edit = !m.dash_edit;
+                        if m.dash_source == DashboardSource::Endpoint {
+                            let edit_label = if m.dash_edit { "done" } else { "edit" };
+                            if ui.button(edit_label).clicked() {
+                                m.dash_edit = !m.dash_edit;
+                            }
                         }
                     });
                 });
-                let keys: Vec<String> = m.dash.fields.iter().filter(|k| known_field(k)).cloned().collect();
+                let keys: Vec<String> = match m.dash_source {
+                    DashboardSource::Endpoint => {
+                        m.dash.fields.iter().filter(|k| known_field(k)).cloned().collect()
+                    }
+                    DashboardSource::GpuTaskMan => {
+                        m.dash_values.iter().map(|(key, _)| key.clone()).collect()
+                    }
+                    DashboardSource::Unavailable => Vec::new(),
+                };
+                if keys.is_empty() {
+                    let message = match m.dash_source {
+                        DashboardSource::Endpoint => "No metrics selected.",
+                        DashboardSource::GpuTaskMan => "Waiting for GpuTaskMan data.",
+                        DashboardSource::Unavailable => "No metrics or GpuTaskMan data available.",
+                    };
+                    ui.label(egui::RichText::new(message).color(egui::Color32::GRAY));
+                }
                 let width = ui.available_width().max(TILE_W);
                 let cols = ((width / TILE_W).floor() as usize).clamp(1, 6);
                 let n = keys.len().max(1);
@@ -835,8 +908,12 @@ fn dash_viewport(model: &Mutex<Model>, ui: &mut egui::Ui) {
                             .show(ui, |ui| {
                                 ui.set_min_width(TILE_W - 16.0);
                                 ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new(field_title(key)).small().color(egui::Color32::GRAY));
-                                    if m.dash_edit {
+                                    let title = match m.dash_source {
+                                        DashboardSource::GpuTaskMan => gputaskman::field_title(key),
+                                        _ => field_title(key),
+                                    };
+                                    ui.label(egui::RichText::new(title).small().color(egui::Color32::GRAY));
+                                    if m.dash_source == DashboardSource::Endpoint && m.dash_edit {
                                         if ui.small_button("up").clicked() {
                                             move_key = Some((key.clone(), -1));
                                         }
@@ -849,7 +926,9 @@ fn dash_viewport(model: &Mutex<Model>, ui: &mut egui::Ui) {
                                     egui::Label::new(egui::RichText::new(value).strong().color(egui::Color32::from_rgb(0x00, 0xff, 0x66)))
                                         .sense(egui::Sense::click_and_drag()),
                                 );
-                                if resp.double_clicked() {
+                                if resp.double_clicked()
+                                    && m.dash_source == DashboardSource::Endpoint
+                                {
                                     drop_key = Some(key.clone());
                                 }
                                 if resp.dragged() {
@@ -863,14 +942,16 @@ fn dash_viewport(model: &Mutex<Model>, ui: &mut egui::Ui) {
                         }
                     }
                 });
-                if let Some(key) = drop_key {
+                if let Some(key) = drop_key.filter(|_| m.dash_source == DashboardSource::Endpoint) {
                     m.dash.fields.retain(|k| k != &key);
                     renumber(&mut m);
                     let _ = save_dashboard(&m.paths.dashboard(), &m.dash);
                     logline(&mut m, format!("[{}] dashboard field {} off", clock(), field_title(&key)));
                     m.dash_layout = (0, 0);
                 }
-                if let Some((key, delta)) = move_key {
+                if let Some((key, delta)) =
+                    move_key.filter(|_| m.dash_source == DashboardSource::Endpoint)
+                {
                     move_field(&mut m.dash.fields, &key, delta);
                     renumber(&mut m);
                     let _ = save_dashboard(&m.paths.dashboard(), &m.dash);
@@ -999,28 +1080,45 @@ fn arm_metrics(m: &mut Model) {
     m.dash_fetching = true;
     m.next_fetch = Some(Instant::now() + Duration::from_secs(m.dash.refresh.max(1)));
     let url = m.dash.url.clone();
+    let token = m.dash.metrics_token.clone();
+    let gpu_exe = m
+        .dash
+        .extra
+        .get("gputaskman_exe")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
     let tx = m.tx.clone();
     let ctx = m.ctx.clone();
     thread::spawn(move || {
-        let result = netcheck::fetch_metrics(&url, Duration::from_secs(3)).map(|data| {
-            metrics::metric_values(&data)
-                .into_iter()
-                .map(|(k, v)| (k.to_string(), v))
-                .collect()
-        });
+        let result = match netcheck::fetch_metrics(&url, &token, Duration::from_secs(3)) {
+            Ok(data) => MetricsData::Endpoint(
+                metrics::metric_values(&data)
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v))
+                    .collect(),
+            ),
+            Err(error) => {
+                let _ = tx.send(Msg::MetricsFallbackStarted(error));
+                ctx.request_repaint();
+                match gputaskman::collect_values(gpu_exe.as_deref()) {
+                    Ok(values) => MetricsData::GpuTaskMan(values),
+                    Err(error) => MetricsData::Unavailable(error),
+                }
+            }
+        };
         let _ = tx.send(Msg::Metrics(result));
         ctx.request_repaint();
     });
 }
 
-fn apply_metrics(m: &mut Model, result: Result<Vec<(String, String)>, String>) {
+fn apply_metrics(m: &mut Model, result: MetricsData) {
     m.dash_fetching = false;
     match result {
-        Err(e) => {
-            m.dash_stamp = format!("fetch failed: {}", textutil::clip(&e, 70));
-            logline(m, format!("[{}] dashboard fetch failed: {e}", clock()));
-        }
-        Ok(values) => {
+        MetricsData::Endpoint(values) => {
+            if m.dash_source != DashboardSource::Endpoint {
+                m.dash_layout = (0, 0);
+            }
+            m.dash_source = DashboardSource::Endpoint;
             for key in m.dash.fields.clone() {
                 if let Some((_, text)) = values.iter().find(|(k, _)| k == &key) {
                     note_extreme(m, &key, text);
@@ -1028,6 +1126,20 @@ fn apply_metrics(m: &mut Model, result: Result<Vec<(String, String)>, String>) {
             }
             m.dash_values = values;
             m.dash_stamp = format!("updated {}", clock());
+        }
+        MetricsData::GpuTaskMan(values) => {
+            m.dash_source = DashboardSource::GpuTaskMan;
+            m.dash_edit = false;
+            m.dash_values = values;
+            m.dash_layout = (0, 0);
+            m.dash_stamp = format!("GpuTaskMan only - updated {}", clock());
+        }
+        MetricsData::Unavailable(error) => {
+            m.dash_source = DashboardSource::Unavailable;
+            m.dash_values.clear();
+            m.dash_layout = (0, 0);
+            m.dash_stamp = format!("no GPU data: {}", textutil::clip(&error, 70));
+            logline(m, format!("[{}] GpuTaskMan fallback failed: {error}", clock()));
         }
     }
 }

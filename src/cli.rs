@@ -272,7 +272,7 @@ fn cmd_metrics(paths: &Paths, watch: Option<u64>, gateway_flag: bool) -> i32 {
     }
     let url = textutil::rewrite_local_host(&dash.url, &gateway);
     loop {
-        let data = match netcheck::fetch_metrics(&url, Duration::from_secs(3)) {
+        let data = match netcheck::fetch_metrics(&url, &dash.metrics_token, Duration::from_secs(3)) {
             Ok(v) => v,
             Err(e) => {
                 println!("fetch failed: {e}");
